@@ -53,7 +53,7 @@ jobs:
           headers=$(mktemp)
           trap 'rm -f "$headers"' EXIT
           if result=$(curl --silent --show-error --output /dev/null --dump-header "$headers" \
-            --write-out '%{http_code} %{time_total}' --connect-timeout 15 --max-time 120 \
+            --write-out '%{http_code} %{time_total}' --connect-timeout 15 --max-time 180 \
             "${BACKEND_URL%/}/api/products"); then
             read -r code elapsed <<< "$result"
             echo "API del catálogo: HTTP $code en ${elapsed}s"
