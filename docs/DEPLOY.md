@@ -154,3 +154,6 @@ Abrir la web, entrar en `/admin/login` con la clave de producción, crear un cua
 - Rotar `JWT_SECRET`: cambiarlo en Render; invalida las sesiones abiertas, nada más.
 - Los crons de GitHub Actions se desactivan tras 60 días sin commits en repos públicos:
   reactivar desde la pestaña **Actions** o hacer cualquier commit.
+6. **Comprobar disponibilidad.** GitHub Actions mantiene el ping diario de Supabase a las 07:00 de Perú y comprueba `/api/products` en Render una vez al día a las 07:23 de Perú. Desde **Actions → keep-alive → Run workflow** se pueden comprobar ambos servicios.
+   GitHub puede retrasar los horarios. La comprobación de Render no pretende mantenerlo despierto: deja hasta tres minutos para un arranque en frío y marca como fallo tanto un timeout como un HTTP 429, sin reintentar la solicitud.
+   El servicio gratuito puede dormirse sin tráfico. Si todavía está configurado el pinger externo de cron-job.org, su historial se verifica por separado; este cambio no lo activa, pausa ni modifica.
