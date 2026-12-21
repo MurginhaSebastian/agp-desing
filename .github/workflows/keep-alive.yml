@@ -1,49 +1,77 @@
-# Mantiene despiertos los servicios gratuitos.
-# - Supabase pausa el proyecto tras 7 días sin actividad → un ping diario a su API REST.
-# - Render duerme el backend tras 15 min sin tráfico → ping cada 10 min, solo cuando exista
-#   la variable de repositorio BACKEND_URL (gh variable set BACKEND_URL --body https://...).
-# Ojo: GitHub desactiva los crons de un repo público tras 60 días sin commits; se reactiva
-# desde la pestaña Actions o con cualquier commit.
+# Supabase conserva su ping diario. Render se comprueba una vez al día,
+# no como keep-alive: GitHub no garantiza la hora del cron.
+# Una ejecución manual comprueba ambos servicios.
 name: keep-alive
 
 on:
   schedule:
-    - cron: "0 12 * * *"    # diario, 07:00 Perú
-    - cron: "*/10 * * * *"  # cada 10 min (solo actúa el job de Render)
+    - cron: "0 12 * * *"   # Supabase: 07:00 Perú
+    - cron: "23 12 * * *"  # Render: 07:23 Perú
   workflow_dispatch:
 
-# El token del workflow no necesita tocar nada del repositorio: solo hace dos curl.
 permissions: {}
 
 jobs:
   supabase:
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 12 * * *'
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
       - name: Ping a la API REST de Supabase
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
-          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
-            echo "Faltan los secretos SUPABASE_URL / SUPABASE_ANON_KEY"; exit 1
+          if [[ -z "$SUPABASE_URL" || -z "$SUPABASE_ANON_KEY" ]]; then
+            echo "::error::Faltan SUPABASE_URL o SUPABASE_ANON_KEY."
+            exit 1
           fi
-          code=$(curl -s -o /dev/null -w "%{http_code}" \
-            "$SUPABASE_URL/rest/v1/products?select=id&limit=1" \
-            -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY")
-          echo "Supabase respondió $code"
-          [ "$code" = "200" ]
+          if code=$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" \
+            --connect-timeout 15 --max-time 30 "${SUPABASE_URL%/}/rest/v1/products?select=id&limit=1" \
+            -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY"); then
+            echo "Supabase respondió HTTP $code"
+            [[ "$code" == "200" ]]
+          else
+            rc=$?
+            echo "::error::Falló la conexión a Supabase (curl $rc)."
+            exit "$rc"
+          fi
 
   render:
-    if: vars.BACKEND_URL != '' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '*/10 * * * *')
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 12 * * *'
     runs-on: ubuntu-latest
+    timeout-minutes: 4
     steps:
-      - name: Ping al backend
+      - name: Comprobar la API del catálogo
         env:
-          # Por variable de entorno, no interpolado dentro del script: lo que venga de vars/secrets
-          # no debe poder convertirse en comandos del shell.
           BACKEND_URL: ${{ vars.BACKEND_URL }}
         run: |
-          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$BACKEND_URL/api/products")
-          echo "Backend respondió $code"
-          [ "$code" = "200" ]
+          if [[ -z "$BACKEND_URL" ]]; then
+            echo "::error::Falta la variable de repositorio BACKEND_URL."
+            exit 1
+          fi
+          headers=$(mktemp)
+          trap 'rm -f "$headers"' EXIT
+          if result=$(curl --silent --show-error --output /dev/null --dump-header "$headers" \
+            --write-out '%{http_code} %{time_total}' --connect-timeout 15 --max-time 180 \
+            "${BACKEND_URL%/}/api/products"); then
+            read -r code elapsed <<< "$result"
+            echo "API del catálogo: HTTP $code en ${elapsed}s"
+            case "$code" in
+              200) exit 0 ;;
+              429)
+                retry_after=$(awk 'tolower($1) == "retry-after:" { gsub("\r", "", $2); v=$2 } END { if (v ~ /^[0-9]+$/) print v }' "$headers")
+                if [[ -n "$retry_after" ]]; then echo "Retry-After: ${retry_after}s"; fi
+                echo "::error::La API limitó la solicitud (HTTP 429). No se reintentó."
+                exit 1 ;;
+              *) echo "::error::La API no devolvió HTTP 200."; exit 1 ;;
+            esac
+          else
+            rc=$?
+            if [[ "$rc" == "28" ]]; then
+              echo "::error::Se agotó el tiempo al comprobar la API del catálogo (curl 28)."
+            else
+              echo "::error::Falló la conexión a la API del catálogo (curl $rc)."
+            fi
+            exit "$rc"
+          fi
